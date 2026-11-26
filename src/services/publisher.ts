@@ -86,8 +86,10 @@ async function loadChannel(pool: Pool, id: string) {
 export async function publishDue(pool: Pool, log: Log, limit = 5): Promise<number> {
   const claimed = (await pool.query(
     `UPDATE posts SET status = 'publishing', started_at = now(), updated_at = now()
-      WHERE id IN (SELECT id FROM posts WHERE status = 'scheduled' AND scheduled_at <= now()
-                    ORDER BY scheduled_at FOR UPDATE SKIP LOCKED LIMIT $1)
+      WHERE status = 'scheduled' AND id IN (
+        SELECT p.id FROM posts p JOIN tenants t ON t.id = p.tenant_id
+         WHERE t.active AND p.status = 'scheduled' AND p.scheduled_at <= now()
+         ORDER BY p.scheduled_at FOR UPDATE OF p SKIP LOCKED LIMIT $1)
       RETURNING *`,
     [limit],
   )).rows

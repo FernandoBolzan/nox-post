@@ -95,6 +95,23 @@ describe('fluxo completo', () => {
     expect((await app.inject({ method: 'GET', url: '/v1/channels', headers: { authorization: 'Bearer pnox_errada' } })).statusCode).toBe(401)
   })
 
+  it('desativar o tenant cancela a fila, que não volta após reativação', async () => {
+    await connect()
+    const ch = (await app.inject({ method: 'GET', url: '/v1/channels', headers: auth() })).json().channels[0]
+    const post = (await app.inject({ method: 'POST', url: '/v1/posts', headers: auth(), payload: { channelId: ch.id, text: 'Não publicar após revogação' } })).json().post
+    const tenant = (await pool.query('SELECT tenant_id FROM posts WHERE id = $1', [post.id])).rows[0].tenant_id
+    const toggle = (active: boolean) => app.inject({ method: 'PATCH', url: `/admin/tenants/${tenant}`, headers: { authorization: `Bearer ${ADMIN}` }, payload: { active } })
+    expect((await toggle(false)).statusCode).toBe(200)
+    expect((await pool.query('SELECT status FROM posts WHERE id = $1', [post.id])).rows[0].status).toBe('cancelled')
+    // Fila legada: em versões anteriores desativar só bloqueava a chave, não o worker.
+    await pool.query("UPDATE posts SET status = 'scheduled' WHERE id = $1", [post.id])
+    expect(await publishDue(pool, log)).toBe(0)
+    expect((await toggle(true)).statusCode).toBe(200)
+    expect((await app.inject({ method: 'GET', url: `/v1/posts/${post.id}`, headers: auth() })).json().post.status).toBe('cancelled')
+    expect(await publishDue(pool, log)).toBe(0)
+    expect(state.publish).toEqual([])
+  })
+
   it('conecta canais pelo OAuth e redireciona com os ids e o ref', async () => {
     const { cb, st } = await connect()
     expect(cb.statusCode).toBe(302)

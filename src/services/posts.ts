@@ -43,14 +43,16 @@ export async function createPost(db: Db, tenantId: string, input: z.infer<typeof
   validateFor(ch.network, input)
   const row = (await db.query(
     `INSERT INTO posts (tenant_id, channel_id, external_ref, text, media, settings, scheduled_at)
-     VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now()))
+     SELECT id, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now())
+       FROM (SELECT id FROM tenants WHERE id = $1 AND active FOR SHARE) AS enabled
      ON CONFLICT (tenant_id, external_ref) WHERE external_ref IS NOT NULL DO NOTHING
      RETURNING *`,
     [tenantId, ch.id, input.externalRef ?? null, input.text, JSON.stringify(input.media), JSON.stringify(input.settings), input.scheduledAt ?? null],
   )).rows[0]
   if (!row) {
     // Corrida com outra chamada de mesmo externalRef.
-    const existing = (await db.query('SELECT * FROM posts WHERE tenant_id = $1 AND external_ref = $2', [tenantId, input.externalRef])).rows[0]
+    const existing = input.externalRef && (await db.query('SELECT * FROM posts WHERE tenant_id = $1 AND external_ref = $2', [tenantId, input.externalRef])).rows[0]
+    if (!existing) throw new AppError(403, 'TENANT_DISABLED', 'tenant desativado')
     return { post: postView(existing), created: false }
   }
   return { post: postView(row), created: true }
@@ -106,7 +108,8 @@ export async function retryPost(db: Db, tenantId: string, id: string, scheduledA
   const row = (await db.query(
     `UPDATE posts SET status = 'scheduled', error = NULL, pending_data = NULL, checks = 0, next_check_at = NULL, started_at = NULL,
             scheduled_at = COALESCE($3::timestamptz, now()), updated_at = now()
-      WHERE id = $1 AND tenant_id = $2 AND status = 'failed' RETURNING *`,
+      WHERE id = $1 AND tenant_id = $2 AND status = 'failed'
+        AND EXISTS (SELECT 1 FROM tenants WHERE id = $2 AND active FOR SHARE) RETURNING *`,
     [id, tenantId, scheduledAt ?? null],
   )).rows[0]
   if (!row) {

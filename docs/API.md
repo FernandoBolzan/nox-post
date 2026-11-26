@@ -5,6 +5,8 @@ uma chave de API, conecta os canais dos clientes dele, agenda posts e recebe web
 
 Base: `https://<api>`. JSON UTF-8. Datas em ISO 8601 com fuso (`2026-11-20T12:00:00-03:00`).
 Toda rota `/v1` exige `Authorization: Bearer pnox_...`.
+Desativar um tenant cancela seus posts ainda agendados. Reativar não recupera essa fila.
+Posts já em publicação ou processamento podem ter sido aceitos pela rede e não são desfeitos.
 
 ## 1. Redes
 

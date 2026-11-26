@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import type { Db } from '../lib/db'
+import { withTx, type Db, type Pool } from '../lib/db'
 import { AppError } from '../lib/errors'
 import { newSecret, seal } from '../security/secretBox'
 import { sha256hex } from '../security/signature'
@@ -22,17 +22,26 @@ export async function createTenant(db: Db, p: { name: string; webhookUrl?: strin
   return { tenant: tenantView(row), apiKey, webhookSecret }
 }
 
-export async function updateTenant(db: Db, id: string, p: { name?: string; webhookUrl?: string | null; oauthReturnUrl?: string | null; active?: boolean }) {
-  const row = (await db.query(
-    `UPDATE tenants SET name = COALESCE($2, name),
-            webhook_url = CASE WHEN $3::boolean THEN $4 ELSE webhook_url END,
-            oauth_return_url = CASE WHEN $5::boolean THEN $6 ELSE oauth_return_url END,
-            active = COALESCE($7, active)
-      WHERE id = $1 RETURNING *`,
-    [id, p.name ?? null, p.webhookUrl !== undefined, p.webhookUrl ?? null, p.oauthReturnUrl !== undefined, p.oauthReturnUrl ?? null, p.active ?? null],
-  )).rows[0]
-  if (!row) throw new AppError(404, 'TENANT_NOT_FOUND', 'tenant não encontrado')
-  return tenantView(row)
+export async function updateTenant(pool: Pool, id: string, p: { name?: string; webhookUrl?: string | null; oauthReturnUrl?: string | null; active?: boolean }) {
+  return withTx(pool, async db => {
+    const previous = p.active === true
+      ? (await db.query('SELECT active FROM tenants WHERE id = $1 FOR UPDATE', [id])).rows[0]
+      : undefined
+    const row = (await db.query(
+      `UPDATE tenants SET name = COALESCE($2, name),
+              webhook_url = CASE WHEN $3::boolean THEN $4 ELSE webhook_url END,
+              oauth_return_url = CASE WHEN $5::boolean THEN $6 ELSE oauth_return_url END,
+              active = COALESCE($7, active)
+        WHERE id = $1 RETURNING *`,
+      [id, p.name ?? null, p.webhookUrl !== undefined, p.webhookUrl ?? null, p.oauthReturnUrl !== undefined, p.oauthReturnUrl ?? null, p.active ?? null],
+    )).rows[0]
+    if (!row) throw new AppError(404, 'TENANT_NOT_FOUND', 'tenant não encontrado')
+    // Também limpa filas legadas de tenants já inativos antes de reativá-los.
+    if (p.active === false || previous?.active === false) {
+      await db.query("UPDATE posts SET status = 'cancelled', updated_at = now() WHERE tenant_id = $1 AND status = 'scheduled'", [id])
+    }
+    return tenantView(row)
+  })
 }
 
 /** Gera chave nova (a antiga para de valer na hora) e, se pedido, segredo de webhook novo. */
