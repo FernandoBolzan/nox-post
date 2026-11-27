@@ -34,8 +34,8 @@ async function finish(pool: Pool, post: any, outcome: PublishOutcome) {
     } else {
       await c.query(
         `UPDATE posts SET status = 'processing', pending_data = $2, checks = checks + 1,
-                next_check_at = now() + make_interval(secs => $3), updated_at = now() WHERE id = $1`,
-        [post.id, JSON.stringify(outcome.pendingData ?? null), CHECK_EVERY_S],
+                next_check_at = GREATEST(now() + make_interval(secs => $3), $4::timestamptz), remote_url = COALESCE($5, remote_url), updated_at = now() WHERE id = $1`,
+        [post.id, JSON.stringify(outcome.pendingData ?? null), CHECK_EVERY_S, outcome.checkAt ?? null, outcome.remoteUrl ?? null],
       )
     }
     await c.query('COMMIT')
@@ -88,7 +88,7 @@ export async function publishDue(pool: Pool, log: Log, limit = 5): Promise<numbe
     `UPDATE posts SET status = 'publishing', started_at = now(), updated_at = now()
       WHERE status = 'scheduled' AND id IN (
         SELECT p.id FROM posts p JOIN tenants t ON t.id = p.tenant_id
-         WHERE t.active AND p.status = 'scheduled' AND p.scheduled_at <= now()
+         WHERE t.active AND p.status = 'scheduled' AND (p.scheduled_at <= now() OR p.settings->>'privacy' = 'scheduled')
          ORDER BY p.scheduled_at FOR UPDATE OF p SKIP LOCKED LIMIT $1)
       RETURNING *`,
     [limit],
@@ -99,7 +99,9 @@ export async function publishDue(pool: Pool, log: Log, limit = 5): Promise<numbe
       const provider = getProvider(channel?.network)
       if (!channel || !provider) throw new ProviderError('fatal', 'canal ou rede indisponível')
       if (channel.status !== 'active') throw new ProviderError('reauth', channel.status === 'needs_reauth' ? 'canal precisa ser reconectado' : 'canal desconectado')
-      const input = { text: post.text, media: post.media, settings: post.settings }
+      const input = { text: post.text, media: post.media, settings: post.settings.privacy === 'scheduled'
+        ? { ...post.settings, publishAt: new Date(post.scheduled_at).toISOString() }
+        : post.settings }
       const outcome = await withCredentials(pool, channel, (creds) => provider.publish(channelCtx(channel), creds, input))
       if (outcome.status === 'processing' && !provider.check) throw new ProviderError('fatal', `${provider.network}: processing sem check`)
       await finish(pool, post, outcome)

@@ -3,7 +3,7 @@
 // /photos não publicadas + /feed com attached_media, e /videos com file_url.
 import { ProviderError } from '../lib/errors'
 import { pjson } from './http'
-import { isVideo } from './media'
+import { isVideo, mediaBuffer } from './media'
 import { FACEBOOK_RULES, GRAPH, classifyWith, metaAuthUrl, metaLongLivedToken, metaPages } from './meta'
 import type { Provider } from './types'
 
@@ -41,12 +41,29 @@ export const facebook: Provider = {
     const json = { 'Content-Type': 'application/json' }
 
     if (post.media.length === 1 && isVideo(post.media[0])) {
+      const media = post.media[0]
+      let body: string | FormData = JSON.stringify({
+        file_url: media.url, description: post.text, published: true,
+        ...(post.settings.title ? { title: post.settings.title } : {}),
+      })
+      let headers: Record<string, string> = json
+      if (media.thumbnail) {
+        const extension = new URL(media.thumbnail).pathname.split('.').at(-1)?.toLowerCase()
+        const mime = extension === 'png' ? 'image/png' : extension === 'jpg' || extension === 'jpeg' ? 'image/jpeg' : undefined
+        if (!mime) throw new ProviderError('fatal', 'facebook: a capa precisa estar em PNG ou JPEG')
+        const bytes = await mediaBuffer(media.thumbnail)
+        if (bytes.length === 0 || bytes.length > 50 * 1024 * 1024) throw new ProviderError('fatal', 'facebook: a capa precisa ter até 50 MB')
+        const form = new FormData()
+        form.set('file_url', media.url)
+        form.set('description', post.text)
+        form.set('published', 'true')
+        if (post.settings.title) form.set('title', String(post.settings.title))
+        form.set('thumb', new Blob([new Uint8Array(bytes)], { type: mime }), `thumbnail.${extension}`)
+        body = form
+        headers = {}
+      }
       const v = await pjson(`${GRAPH}/${id}/videos?access_token=${token}&fields=id,permalink_url`, {
-        method: 'POST', headers: json, classify, label: 'facebook: enviar vídeo',
-        body: JSON.stringify({
-          file_url: post.media[0].url, description: post.text, published: true,
-          ...(post.settings.title ? { title: post.settings.title } : {}),
-        }),
+        method: 'POST', headers, classify, label: 'facebook: enviar vídeo', body,
       })
       return { status: 'published', remoteId: v.id, remoteUrl: `https://www.facebook.com/reel/${v.id}` }
     }

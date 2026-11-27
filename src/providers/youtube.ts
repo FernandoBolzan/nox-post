@@ -4,8 +4,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { ProviderError } from '../lib/errors'
 import type { Classify } from './http'
-import { env, form, pjson, requireScopes, sleep } from './http'
-import { isVideo, mediaChunk, mediaSize } from './media'
+import { env, form, pfetch, pjson, requireScopes, sleep } from './http'
+import { isVideo, mediaBuffer, mediaChunk, mediaSize } from './media'
 import type { Credentials, Provider } from './types'
 
 const SCOPES = ['https://www.googleapis.com/auth/youtube.upload', 'https://www.googleapis.com/auth/youtube.readonly']
@@ -83,7 +83,7 @@ export const youtube: Provider = {
     if (title.length > 100) return 'YouTube: título passa de 100 caracteres'
     if (/[<>]/.test(title)) return 'YouTube: título não pode ter < ou >'
     if (post.text.length > 5000) return 'YouTube: descrição passa de 5.000 caracteres'
-    if (post.settings.privacy && !['public', 'unlisted', 'private'].includes(post.settings.privacy)) return 'YouTube: privacy deve ser public, unlisted ou private'
+    if (post.settings.privacy && !['public', 'unlisted', 'private', 'scheduled'].includes(post.settings.privacy)) return 'YouTube: privacy deve ser public, unlisted ou private'
     return null
   },
 
@@ -91,6 +91,8 @@ export const youtube: Provider = {
     const url = post.media[0].url
     const size = await mediaSize(url)
     const s = post.settings
+    const native = s.privacy === 'scheduled'
+    if (native && !(Date.parse(s.publishAt) > Date.now())) throw new ProviderError('fatal', 'O horário do YouTube passou. Escolha outro horário.')
     const init = await fetch('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status', {
       method: 'POST',
       headers: {
@@ -99,7 +101,7 @@ export const youtube: Provider = {
       },
       body: JSON.stringify({
         snippet: { title: String(s.title).slice(0, 100), description: post.text.slice(0, 5000), tags: s.tags ?? [], categoryId: String(s.categoryId ?? '22') },
-        status: { privacyStatus: s.privacy ?? 'public', selfDeclaredMadeForKids: !!s.madeForKids },
+        status: { privacyStatus: native ? 'private' : s.privacy ?? 'public', ...(native && { publishAt: s.publishAt }), selfDeclaredMadeForKids: !!s.madeForKids },
       }),
       signal: AbortSignal.timeout(60_000),
     })
@@ -128,6 +130,9 @@ export const youtube: Provider = {
       if (!res) throw new ProviderError('transient', 'youtube: upload sem resposta')
       if (res.ok) {
         const video: any = await res.json()
+        if (native || post.media[0].thumbnail) {
+          return { status: 'processing', pendingData: { videoId: video.id, thumbnailUrl: post.media[0].thumbnail, ...(native && { publishAt: s.publishAt }) } }
+        }
         return { status: 'published', remoteId: video.id, remoteUrl: `https://youtu.be/${video.id}` }
       }
       if (res.status !== 308) {
@@ -136,5 +141,46 @@ export const youtube: Provider = {
       }
     }
     throw new ProviderError('fatal', 'youtube: upload terminou sem confirmação do vídeo')
+  },
+
+  async check(_channel, creds, pendingData) {
+    const videoId = typeof pendingData?.videoId === 'string' ? pendingData.videoId : ''
+    const thumbnailUrl = typeof pendingData?.thumbnailUrl === 'string' ? pendingData.thumbnailUrl : ''
+    const native = typeof pendingData?.publishAt === 'string'
+    if (!videoId || (!thumbnailUrl && !native)) throw new ProviderError('fatal', 'youtube: dados de processamento inválidos')
+
+    const query = new URLSearchParams({ part: 'processingDetails,status', id: videoId })
+    const result = await pjson(`https://www.googleapis.com/youtube/v3/videos?${query}`, {
+      headers: { Authorization: `Bearer ${creds.accessToken}` }, classify, label: 'youtube: verificar processamento',
+    })
+    const video = result.items?.[0]
+    if (!video) throw new ProviderError('fatal', 'youtube: vídeo não encontrado após o upload')
+    const processingStatus = video.processingDetails?.processingStatus
+    if (processingStatus === 'failed' || processingStatus === 'terminated') {
+      const reason = video.processingDetails?.processingFailureReason ?? video.status?.failureReason ?? 'o YouTube não conseguiu processar o vídeo'
+      throw new ProviderError('fatal', `youtube: ${reason}`)
+    }
+    if (processingStatus !== 'succeeded') return { status: 'processing', pendingData }
+
+    if (thumbnailUrl) {
+      const bytes = await mediaBuffer(thumbnailUrl)
+      const mime = bytes.subarray(0, 4).equals(Buffer.from([137, 80, 78, 71])) ? 'image/png'
+        : bytes[0] === 255 && bytes[1] === 216 ? 'image/jpeg' : undefined
+      if (!mime) throw new ProviderError('fatal', 'youtube: a capa precisa estar em PNG ou JPEG')
+      if (bytes.length === 0 || bytes.length > 50 * 1024 * 1024) throw new ProviderError('fatal', 'youtube: a capa precisa ter até 50 MB')
+
+      const setUrl = new URL('https://www.googleapis.com/upload/youtube/v3/thumbnails/set')
+      setUrl.search = new URLSearchParams({ uploadType: 'media', videoId }).toString()
+      await pfetch(setUrl.toString(), {
+        method: 'POST', headers: { Authorization: `Bearer ${creds.accessToken}`, 'Content-Type': mime },
+        body: new Uint8Array(bytes), classify, label: 'youtube: enviar capa personalizada', any2xx: true,
+      })
+    }
+    if (native && video.status?.privacyStatus !== 'public') {
+      const at = Date.parse(video.status?.publishAt)
+      if (!Number.isFinite(at)) throw new ProviderError('fatal', 'Confira no YouTube Studio: o vídeo não tem mais um agendamento público.')
+      return { status: 'processing', remoteUrl: `https://youtu.be/${videoId}`, checkAt: new Date(at), pendingData: { videoId, publishAt: new Date(at).toISOString() } }
+    }
+    return { status: 'published', remoteId: videoId, remoteUrl: `https://youtu.be/${videoId}` }
   },
 }

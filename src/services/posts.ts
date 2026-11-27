@@ -29,7 +29,10 @@ async function channelOf(db: Db, tenantId: string, channelId: string) {
   return ch
 }
 
-function validateFor(network: string, post: { text: string; media: any[]; settings: Record<string, any> }) {
+function validateFor(network: string, at: string | Date | undefined, post: { text: string; media: any[]; settings: Record<string, any> }) {
+  if (post.settings.privacy === 'scheduled' && (network !== 'youtube' || !at || !(new Date(at).getTime() > Date.now()))) {
+    throw new AppError(422, 'POST_INVALID', 'O agendamento direto no YouTube exige uma data futura.')
+  }
   const msg = getProvider(network)?.validate(post)
   if (msg) throw new AppError(422, 'POST_INVALID', msg)
 }
@@ -40,7 +43,7 @@ export async function createPost(db: Db, tenantId: string, input: z.infer<typeof
     if (existing) return { post: postView(existing), created: false }
   }
   const ch = await channelOf(db, tenantId, input.channelId)
-  validateFor(ch.network, input)
+  validateFor(ch.network, input.scheduledAt, input)
   const row = (await db.query(
     `INSERT INTO posts (tenant_id, channel_id, external_ref, text, media, settings, scheduled_at)
      SELECT id, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now())
@@ -81,7 +84,7 @@ export async function updatePost(db: Db, tenantId: string, id: string, input: z.
   if (cur.status !== 'scheduled') throw new AppError(409, 'POST_NOT_EDITABLE', `post em ${cur.status} não pode ser alterado`)
   const ch = await channelOf(db, tenantId, cur.channel_id)
   const next = { text: input.text ?? cur.text, media: input.media ?? cur.media, settings: input.settings ?? cur.settings }
-  validateFor(ch.network, next)
+  validateFor(ch.network, input.scheduledAt ?? cur.scheduled_at, next)
   const row = (await db.query(
     `UPDATE posts SET text = $3, media = $4, settings = $5, scheduled_at = COALESCE($6::timestamptz, scheduled_at), updated_at = now()
       WHERE id = $1 AND tenant_id = $2 AND status = 'scheduled' RETURNING *`,
@@ -105,6 +108,10 @@ export async function cancelPost(db: Db, tenantId: string, id: string) {
 
 /** Post que falhou volta para a fila (na hora ou na data informada). */
 export async function retryPost(db: Db, tenantId: string, id: string, scheduledAt?: string) {
+  const original = await getPost(db, tenantId, id)
+  if (original.settings?.privacy === 'scheduled') {
+    throw new AppError(409, 'POST_NOT_RETRYABLE', 'Confira o vídeo no YouTube Studio antes de criar outro agendamento.')
+  }
   const row = (await db.query(
     `UPDATE posts SET status = 'scheduled', error = NULL, pending_data = NULL, checks = 0, next_check_at = NULL, started_at = NULL,
             scheduled_at = COALESCE($3::timestamptz, now()), updated_at = now()

@@ -62,6 +62,10 @@ describe('validações', () => {
     expect(youtube.validate(p({ media: [vid] }))).toMatch(/title/)
     expect(youtube.validate(p({ media: [vid], settings: { title: 'Vídeo' } }))).toBeNull()
     expect(youtube.validate(p({ media: [img], settings: { title: 'x' } }))).toMatch(/um vídeo/)
+    for (const privacy of ['public', 'unlisted', 'private']) {
+      expect(youtube.validate(p({ media: [vid], settings: { title: 'Vídeo', privacy } }))).toBeNull()
+    }
+    expect(youtube.validate(p({ media: [vid], settings: { title: 'Vídeo', privacy: 'youtube-scheduled' } }))).toMatch(/privacy/)
   })
   it('tiktok exige um vídeo', () => {
     expect(tiktok.validate(p({ media: [vid] }))).toBeNull()
@@ -71,6 +75,72 @@ describe('validações', () => {
     expect(facebook.validate(p({ media: [img, vid] }))).toMatch(/misturar/)
     expect(linkedin.validate(p({ media: [img, vid] }))).toMatch(/misturar/)
     expect(linkedin.validate(p({ text: 'só texto' }))).toBeNull()
+  })
+})
+
+describe('youtube', () => {
+  const channel = { externalId: 'channel-1', name: 'Canal', username: null, meta: {} }
+  const creds = { accessToken: 'tok' }
+
+  it('agenda no Google em modo privado e aguarda a visibilidade pública', async () => {
+    const publishAt = new Date(Date.now() + 86400000).toISOString()
+    let privacyStatus = 'private'
+    let metadata: any
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (init.method === 'HEAD') return new Response(null, { headers: { 'content-length': '3' } })
+      if (url === 'https://cdn.test/video.mp4') return new Response(new Uint8Array([1, 2, 3]))
+      if (init.method === 'POST') {
+        metadata = JSON.parse(String(init.body))
+        return new Response(null, { headers: { location: 'https://upload.test/video' } })
+      }
+      if (init.method === 'PUT') return res(200, { id: 'video-1' })
+      return res(200, { items: [{ processingDetails: { processingStatus: 'succeeded' }, status: { privacyStatus, publishAt } }] })
+    }))
+    const first = await youtube.publish(channel, creds, {
+      text: 'Descrição', media: [{ url: 'https://cdn.test/video.mp4', type: 'video' }],
+      settings: { title: 'Short', privacy: 'scheduled', publishAt },
+    })
+    expect(metadata.status).toMatchObject({ privacyStatus: 'private', publishAt })
+    if (first.status !== 'processing') throw new Error('Agendamento sem confirmação')
+    const scheduled = await youtube.check!(channel, creds, first.pendingData)
+    expect(scheduled).toMatchObject({ status: 'processing', checkAt: new Date(publishAt), remoteUrl: 'https://youtu.be/video-1' })
+    privacyStatus = 'public'
+    expect(await youtube.check!(channel, creds, first.pendingData)).toMatchObject({ status: 'published' })
+  })
+
+  it('applies the approved custom thumbnail after YouTube processing succeeds', async () => {
+    let processingStatus = 'processing'
+    const calls: { url: string; method: string }[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET'
+      calls.push({ url, method })
+      if (url === 'https://cdn.test/video.mp4' && method === 'HEAD') return new Response(null, { status: 200, headers: { 'content-length': '3' } })
+      if (url === 'https://cdn.test/video.mp4' && method === 'GET') return new Response(new Uint8Array([1, 2, 3]), { status: 200 })
+      if (url === 'https://upload.test/video' && method === 'PUT') return res(200, { id: 'video-1' })
+      if (url.startsWith('https://www.googleapis.com/upload/youtube/v3/videos?')) return new Response(null, { status: 200, headers: { location: 'https://upload.test/video' } })
+      if (url.startsWith('https://www.googleapis.com/youtube/v3/videos?')) {
+        return res(200, { items: [{ processingDetails: { processingStatus } }] })
+      }
+      if (url === 'https://cdn.test/cover.png' && method === 'GET') return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { 'content-type': 'image/png' } })
+      if (url.startsWith('https://www.googleapis.com/upload/youtube/v3/thumbnails/set?')) return res(200, { items: [] })
+      return res(404, 'unexpected request')
+    }))
+
+    const first = await youtube.publish(channel, creds, {
+      text: 'Descrição aprovada.', media: [{ url: 'https://cdn.test/video.mp4', type: 'video', thumbnail: 'https://cdn.test/cover.png' }],
+      settings: { title: 'Vídeo', privacy: 'unlisted' },
+    })
+    expect(first).toMatchObject({ status: 'processing', pendingData: { videoId: 'video-1', thumbnailUrl: 'https://cdn.test/cover.png' } })
+
+    const pending = (first as { status: 'processing'; pendingData: unknown }).pendingData
+    expect(await youtube.check!(channel, creds, pending)).toMatchObject({ status: 'processing' })
+    expect(calls.some(call => call.url.startsWith('https://www.googleapis.com/upload/youtube/v3/thumbnails/set?'))).toBe(false)
+
+    processingStatus = 'succeeded'
+    expect(await youtube.check!(channel, creds, pending)).toEqual({ status: 'published', remoteId: 'video-1', remoteUrl: 'https://youtu.be/video-1' })
+    const thumbnailCall = calls.find(call => call.url.startsWith('https://www.googleapis.com/upload/youtube/v3/thumbnails/set?'))
+    expect(thumbnailCall?.method).toBe('POST')
+    expect(thumbnailCall?.url).toContain('videoId=video-1')
   })
 })
 
@@ -103,6 +173,61 @@ describe('instagram', () => {
     vi.stubGlobal('fetch', vi.fn(async () => res(200, { status_code: 'ERROR', status: 'Error: 2207026' })))
     await expect(instagram.check!(channel, creds, { postType: 'single', containers: ['C1'], message: '' }))
       .rejects.toMatchObject({ kind: 'fatal', message: 'instagram: formato de vídeo não suportado' })
+  })
+
+  it('publica um Story como STORIES, sem confundir com Reel', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      calls.push(url)
+      if (url.includes('/1789/media?')) return res(200, { id: 'STORY_CONTAINER' })
+      if (url.includes('fields=status_code')) return res(200, { status_code: 'FINISHED' })
+      if (url.includes('/1789/media_publish?')) return res(200, { id: 'STORY1' })
+      return res(404, 'unexpected request')
+    }))
+
+    const first = await instagram.publish(channel, creds, {
+      text: 'Texto aprovado.', media: [{ url: 'https://cdn.test/story.mp4', type: 'video' }], settings: { post_type: 'story' },
+    })
+    expect(first).toMatchObject({ status: 'processing', pendingData: { postType: 'stories' } })
+    expect(calls[0]).toContain('media_type=STORIES')
+    expect(calls[0]).not.toContain('media_type=REELS')
+
+    const second = await instagram.check!(channel, creds, (first as { status: 'processing'; pendingData: unknown }).pendingData)
+    expect(second).toMatchObject({ status: 'published', remoteId: 'STORY1' })
+  })
+})
+
+describe('facebook', () => {
+  const channel = { externalId: 'page-1', name: 'Página', username: null, meta: {} }
+  const creds = { accessToken: 'tok' }
+
+  it('sends video description and custom thumbnail to the Page Videos API', async () => {
+    let videoRequest: { body?: unknown; headers?: unknown } | undefined
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (url === 'https://cdn.test/cover.png') return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200 })
+      if (url.startsWith('https://graph.facebook.com/') && url.includes('/page-1/videos?')) {
+        videoRequest = { body: init.body, headers: init.headers }
+        return res(200, { id: 'fb-video-1' })
+      }
+      return res(404, 'unexpected request')
+    }))
+
+    const outcome = await facebook.publish(channel, creds, {
+      text: 'Legenda aprovada.',
+      media: [{ url: 'https://cdn.test/video.mp4', type: 'video', thumbnail: 'https://cdn.test/cover.png' }],
+      settings: { title: 'Vídeo de teste' },
+    })
+
+    expect(outcome).toEqual({ status: 'published', remoteId: 'fb-video-1', remoteUrl: 'https://www.facebook.com/reel/fb-video-1' })
+    expect(videoRequest?.body).toBeInstanceOf(FormData)
+    const form = videoRequest?.body as FormData
+    expect(form.get('file_url')).toBe('https://cdn.test/video.mp4')
+    expect(form.get('description')).toBe('Legenda aprovada.')
+    expect(form.get('title')).toBe('Vídeo de teste')
+    expect(form.get('published')).toBe('true')
+    expect(form.get('thumb')).toBeInstanceOf(Blob)
+    expect((form.get('thumb') as File).type).toBe('image/png')
+    expect((videoRequest?.headers as Record<string, string> | undefined)?.['Content-Type']).toBeUndefined()
   })
 })
 
